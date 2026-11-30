@@ -9,9 +9,11 @@ import base64
 import hashlib
 import io
 import json
+import os
 import shutil
 import tarfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,28 +33,55 @@ def sha(data):
 def get(url):
     if args.offline:
         raise RuntimeError(f'Pinned input unavailable in offline cache: {url}')
+    headers = {'User-Agent': 'Huiming-Ledger-Build'}
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    if token and url.startswith('https://api.github.com/'):
+        # GitHub-hosted runners share egress IPs, so the 60/hour anonymous API
+        # budget is routinely exhausted; an installation token has its own budget.
+        headers['Authorization'] = f'Bearer {token}'
+        headers['Accept'] = 'application/vnd.github+json'
     for attempt in range(3):
         try:
-            request = urllib.request.Request(url, headers={'User-Agent': 'Huiming-Ledger-Build'})
+            request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=90) as response:
                 return response.read()
+        except urllib.error.HTTPError as error:
+            # Quota exhaustion (403/429) will not clear within a retry window.
+            if error.code in (403, 429) or attempt == 2:
+                raise
+            time.sleep(2)
         except Exception:
             if attempt == 2:
                 raise
             time.sleep(2)
 
 
+def pinned_file(api_url, repo, ref, path):
+    """Read a checksum-verified upstream file, preferring the GitHub API.
+
+    When the API budget is exhausted (403/429) fall back to the commit-scoped
+    raw host, which serves the same bytes without the shared-IP API limit.
+    """
+    try:
+        return base64.b64decode(json.loads(get(api_url))['content'])
+    except urllib.error.HTTPError as error:
+        if error.code not in (403, 429):
+            raise
+        return get(f'https://raw.githubusercontent.com/{repo}/{ref}/{path}')
+
+
 def valid(path, digest):
     return path.is_file() and sha(path.read_bytes()) == digest
 
 
+repository = LOCK['repository'].split('github.com/', 1)[1]
 for item in LOCK['sources']:
     path = WORK / 'sdk' / item['path']
     if valid(path, item['sha256']):
         continue
     upstream = 'LICENSE' if item['path'] == 'LICENSE' else 'deploy/ppocr-android/ppocr-sdk/' + item['path']
-    api = f"https://api.github.com/repos/PaddlePaddle/PaddleOCR/contents/{upstream}?ref={LOCK['commit']}"
-    data = base64.b64decode(json.loads(get(api))['content'])
+    api = f"https://api.github.com/repos/{repository}/contents/{upstream}?ref={LOCK['commit']}"
+    data = pinned_file(api, repository, LOCK['commit'], upstream)
     if sha(data) != item['sha256']:
         raise RuntimeError(f'Source checksum mismatch: {upstream}')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,9 +122,10 @@ for notice in LOCK.get('notices', []):
     path = licenses / notice['file']
     if not valid(path, notice['sha256']):
         # The git blob SHA pins the exact notice independently of release-tag movement.
-        repository = notice['url'].split('github.com/')[1].split('/blob/')[0]
-        api = f"https://api.github.com/repos/{repository}/git/blobs/{notice['gitBlobSha']}"
-        data = base64.b64decode(json.loads(get(api))['content'])
+        repo, rest = notice['url'].split('github.com/', 1)[1].split('/blob/', 1)
+        ref, _, notice_path = rest.partition('/')
+        api = f"https://api.github.com/repos/{repo}/git/blobs/{notice['gitBlobSha']}"
+        data = pinned_file(api, repo, ref, notice_path)
         if sha(data) != notice['sha256']:
             raise RuntimeError(f"Notice checksum mismatch: {notice['file']}")
         path.write_bytes(data)
